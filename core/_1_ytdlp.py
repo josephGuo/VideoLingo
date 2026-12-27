@@ -3,6 +3,9 @@ import glob
 import json
 import re
 import subprocess
+import time
+from pathlib import Path
+import package_manager
 from core.utils import *
 from rich.markup import escape
 
@@ -19,9 +22,24 @@ def sanitize_filename(filename):
     # Use default name if filename is empty
     return filename if filename else 'video'
 
+def input_destination(filename, save_path='output'):
+    """(path in output/, "video" or "audio") for a media file of the user, clear of our own output names."""
+    stem, ext = os.path.splitext(filename.replace(' ', '_'))
+    name = (re.sub(r'[^\w\-.]', '', stem).strip('.') or 'video') + ext.lower()
+    if name.lower() in GENERATED_AUDIO_NAMES | GENERATED_VIDEO_NAMES:
+        name = 'input_' + name
+    kind = "video" if ext.lower().lstrip('.') in load_key("allowed_video_formats") else "audio"
+    return os.path.join(save_path, name), kind
+
 def update_ytdlp():
+    """Sites change often, so look for a new yt-dlp, but at most once a day."""
+    checked = Path(sys.prefix) / ".yt-dlp-checked"
     try:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"])
+        if checked.exists() and time.time() - checked.stat().st_mtime < 24 * 3600:
+            from yt_dlp import YoutubeDL
+            return YoutubeDL
+        package_manager.install(["yt-dlp"], upgrade=True, index=package_manager.load_sources().get("PyPI"))
+        checked.touch()
         if 'yt_dlp' in sys.modules:
             del sys.modules['yt_dlp']
         rprint("[green]yt-dlp updated[/green]")
@@ -35,6 +53,47 @@ def needs_cookies(error):
     message = str(error).lower()
     return any(hint in message for hint in ("sign in to confirm", "--cookies", "login required"))
 
+def _get_youtube_metadata(info):
+    metadata_keys = (
+        'title', 'description', 'uploader', 'channel',
+        'upload_date', 'duration', 'thumbnail', 'tags',
+    )
+    return {
+        key: info[key]
+        for key in metadata_keys
+        if info and info.get(key) not in (None, '')
+    }
+
+def _youtube_network_options():
+    youtube = load_key("youtube")
+    options = {}
+    proxy = youtube.get("proxy")
+    if proxy is not None:
+        if not isinstance(proxy, str):
+            raise ValueError('youtube.proxy must be null, an empty string, or a proxy URL')
+        options['proxy'] = proxy.strip()
+
+    cookies_path = str(youtube.get("cookies_path") or "").strip().strip('"')
+    if cookies_path:
+        if not os.path.isfile(cookies_path):
+            raise ValueError(f"Cookies file not found: {cookies_path}")
+        options["cookiefile"] = cookies_path
+    return options
+
+def get_video_info_ytdlp(url):
+    ydl_opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'skip_download': True,
+        'noplaylist': True,
+        **_youtube_network_options(),
+    }
+
+    YoutubeDL = update_ytdlp()
+    with YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    return _get_youtube_metadata(info)
+
 def download_video_ytdlp(url, save_path='output', resolution='1080'):
     os.makedirs(save_path, exist_ok=True)
     ydl_opts = {
@@ -44,23 +103,8 @@ def download_video_ytdlp(url, save_path='output', resolution='1080'):
         'writethumbnail': True,
         'merge_output_format': 'mp4',
         'postprocessors': [{'key': 'FFmpegThumbnailsConvertor', 'format': 'jpg'}],
+        **_youtube_network_options(),
     }
-
-    # None/missing inherits yt-dlp's system/environment proxy discovery.
-    # An empty string explicitly disables proxies; a URL overrides discovery.
-    youtube = load_key("youtube")
-    proxy = youtube.get("proxy")
-    if proxy is not None:
-        if not isinstance(proxy, str):
-            raise ValueError('youtube.proxy must be null, an empty string, or a proxy URL')
-        ydl_opts['proxy'] = proxy.strip()
-
-    # Read Youtube Cookie File
-    cookies_path = str(youtube.get("cookies_path") or "").strip().strip('"')
-    if cookies_path:
-        if not os.path.isfile(cookies_path):
-            raise ValueError(f"Cookies file not found: {cookies_path}")
-        ydl_opts["cookiefile"] = cookies_path
 
     # Get YoutubeDL class after updating
     YoutubeDL = update_ytdlp()

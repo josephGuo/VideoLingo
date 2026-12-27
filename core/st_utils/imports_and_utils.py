@@ -12,12 +12,8 @@ def download_subtitle_zip_button(text: str):
     with zipfile.ZipFile(zip_buffer, "w") as zip_file:
         for file_name in os.listdir(output_dir):
             if file_name.endswith(".srt"):
-                file_path = os.path.join(output_dir, file_name)
-                with open(file_path, "rb") as file:
-                    zip_file.writestr(file_name, file.read())
-    
-    zip_buffer.seek(0)
-    
+                zip_file.write(os.path.join(output_dir, file_name), file_name)
+
     st.download_button(
         label=text,
         data=zip_buffer,
@@ -31,19 +27,21 @@ _GIVE_STAR_BUTTON_TEMPLATE = """
     .github-button {
         display: block;
         width: 100%;
-        padding: 0.5em 1em;
-        color: #144070;
-        background-color: #d0e0f2;
+        padding: 0.45rem 0.75rem;
+        color: var(--text-color);
+        background-color: transparent;
+        border: 1px solid color-mix(in srgb, var(--text-color) 16%, transparent);
         border-radius: 6px;
         text-decoration: none;
-        font-weight: bold;
+        font-size: 0.875rem;
+        font-weight: 600;
         text-align: center;
-        transition: background-color 0.3s ease, color 0.3s ease;
+        transition: border-color 0.15s ease, background-color 0.15s ease;
         box-sizing: border-box;
     }
     .github-button:hover {
-        background-color: #ffffff;
-        color: #144070;
+        background-color: var(--secondary-background-color);
+        border-color: color-mix(in srgb, var(--text-color) 32%, transparent);
     }
 </style>
 <a href="https://github.com/Huanshere/VideoLingo" target="_blank" style="text-decoration: none;">
@@ -59,7 +57,7 @@ def give_star_button():
 
 button_style = """
 <style>
-div.stButton > button:first-child {
+div:is(.stButton, .stDownloadButton) > button:first-child {
     display: block;
     padding: 0.5em 1em;
     color: #144070;
@@ -72,48 +70,18 @@ div.stButton > button:first-child {
     border: 2px solid #D0DFF2;
     font-size: 1.2em;
 }
-div.stButton > button:hover {
+div:is(.stButton, .stDownloadButton) > button:hover {
     background-color: transparent;
     color: #144070;
     border-color: #144070;
 }
-div.stButton > button:active, div.stButton > button:focus {
+div:is(.stButton, .stDownloadButton) > button:active, div:is(.stButton, .stDownloadButton) > button:focus {
     background-color: transparent !important;
     color: #144070 !important;
     border-color: #144070 !important;
     box-shadow: none !important;
 }
-div.stButton > button:active:hover, div.stButton > button:focus:hover {
-    background-color: transparent !important;
-    color: #144070 !important;
-    border-color: #144070 !important;
-    box-shadow: none !important;
-}
-div.stDownloadButton > button:first-child {
-    display: block;
-    padding: 0.5em 1em;
-    color: #144070;
-    background-color: transparent;
-    text-decoration: none;
-    font-weight: bold;
-    text-align: center;
-    transition: all 0.3s ease;
-    box-sizing: border-box;
-    border: 2px solid #D0DFF2;
-    font-size: 1.2em;
-}
-div.stDownloadButton > button:hover {
-    background-color: transparent;
-    color: #144070;
-    border-color: #144070;
-}
-div.stDownloadButton > button:active, div.stDownloadButton > button:focus {
-    background-color: transparent !important;
-    color: #144070 !important;
-    border-color: #144070 !important;
-    box-shadow: none !important;
-}
-div.stDownloadButton > button:active:hover, div.stDownloadButton > button:focus:hover {
+div:is(.stButton, .stDownloadButton) > button:active:hover, div:is(.stButton, .stDownloadButton) > button:focus:hover {
     background-color: transparent !important;
     color: #144070 !important;
     border-color: #144070 !important;

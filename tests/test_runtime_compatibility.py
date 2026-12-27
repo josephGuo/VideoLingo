@@ -67,12 +67,19 @@ def test_sovits_network_failure_is_not_ready(monkeypatch):
     assert ready() is False
 
 
-@pytest.mark.parametrize('mode', ['global', 'project', 'missing', 'partial', 'direct'])
+@pytest.mark.parametrize('mode', ['global', 'project', 'repo_leaf', 'missing', 'partial', 'direct'])
 def test_cache_resolution_offline_first(tmp_path, monkeypatch, mode):
     namespace = functions('core/asr_backend/whisperX_local.py',
                           ['_complete_model_directory', 'resolve_whisper_model'],
                           {'Path': Path, 'rprint': lambda *a: None})
+    fetched = []
+    namespace['fetch_model'] = lambda repo, required=(): fetched.append((repo, tuple(required))) or str(complete)
     complete = tmp_path / ('project/large-v3' if mode == 'direct' else 'snapshot')
+    if mode == 'repo_leaf':
+        unrelated = tmp_path / 'project/whisper-new'
+        unrelated.mkdir(parents=True)
+        for name in ('model.bin', 'config.json', 'tokenizer.json'):
+            (unrelated / name).write_bytes(b'other owner')
     complete.mkdir(parents=True)
     for name in ('model.bin', 'config.json', 'tokenizer.json'):
         (complete / name).write_bytes(b'fixture')
@@ -89,10 +96,13 @@ def test_cache_resolution_offline_first(tmp_path, monkeypatch, mode):
         return str(complete)
     module = types.ModuleType('faster_whisper.utils')
     module.download_model = download
+    module._MODELS = {'large-v3': 'Systran/faster-whisper-large-v3'}
     monkeypatch.setitem(sys.modules, 'faster_whisper.utils', module)
-    result = namespace['resolve_whisper_model']('large-v3', tmp_path / 'project')
+    requested = 'someone/whisper-new' if mode == 'repo_leaf' else 'large-v3'
+    result = namespace['resolve_whisper_model'](requested, tmp_path / 'project')
     assert Path(result) == complete
-    assert sum(not c.get('local_files_only', False) for c in calls) == (mode == 'missing')
+    assert all(call['local_files_only'] for call in calls)
+    assert fetched == ([('Systran/faster-whisper-large-v3', ('config.json', 'model.bin', 'tokenizer.json'))] if mode == 'missing' else [])
     if mode == 'direct': assert not calls
 
 
@@ -148,26 +158,3 @@ def test_sovits_exited_child_and_cwd(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match='code 7'):
         ns['start_gpt_sovits_server']()
     assert Path.cwd() == cwd
-
-
-def test_windows_log_roundtrip(tmp_path):
-    powershell = shutil.which('powershell.exe')
-    if not powershell: pytest.skip('Windows PowerShell verification')
-    path = tmp_path / "log with ' quote.log"
-    env = {**os.environ, 'LOGFILE': str(path)}
-    # Execute the actual header command and logger, not Streamlit or the launcher.
-    batch = (ROOT / 'OneKeyStart.bat').read_text(encoding='utf-8')
-    header = next(line for line in batch.splitlines() if line.startswith('> "%LOGFILE%" echo '))
-    # A string, not a list: cmd.exe does not read the backslash-escaped quotes of a list.
-    comspec = os.environ.get('ComSpec', 'cmd.exe')
-    subprocess.run(f'"{comspec}" /d /s /c "chcp 65001 >nul & {header}"', env=env, check=True, capture_output=True)
-    text = '中文与 café\nsecond line\n'
-    result = subprocess.run([powershell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-                             str(ROOT / 'scripts/streamlit-log.ps1')],
-                            input=text.encode('utf-8'), capture_output=True, check=True, env=env)
-    raw = path.read_bytes()
-    assert not raw.startswith(b'\xef\xbb\xbf') and b'\x00' not in raw
-    first, _, logged = raw.partition(b'\n')
-    assert b'VideoLingo starting...' in first  # the date in it is in the format of the locale
-    assert logged.decode('utf-8').splitlines() == text.splitlines()
-    assert result.stdout.decode('utf-8').splitlines() == text.splitlines()

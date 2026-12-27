@@ -22,9 +22,9 @@ Videolingo 是一个高度集成的视频翻译系统，能够自动执行一系
 *   `core/asr_backend/demucs_vl.py`: 使用 Demucs 模型 (`htdemucs`) 将音频分离为人声和背景音轨，从而提高后续 ASR 的质量。
 *   `core/asr_backend/audio_preprocess.py`: 包含准备音频的基本功能：音量标准化 (`pydub`)、视频到音频的转换 (`ffmpeg`)、静音检测 (`ffmpeg`)、音频时长计算 (`ffmpeg`)、将长音频文件拆分为可管理的片段、将 ASR 结果处理为 DataFrames、保存结果以及存储检测到的语言。
 *   `core/asr_backend/qwen_asr_local.py`: 默认的本地 ASR。用 Qwen3-ASR（1.7B/0.6B）转写原始音频，再用 Qwen3-ForcedAligner-0.6B 把文本对齐到人声音轨；音频按不超过 180 秒、在低能量处切分的窗口处理。Apple Silicon 上使用 MLX（mlx-audio，8bit），其他平台使用官方 qwen-asr 的 transformers 后端；把对齐时去掉的标点贴回词上，输出与 WhisperX 相同的 segment/word 结构。
-*   `core/asr_backend/whisperX_local.py`: 手动安装的后端（`whisper.backend: whisperx`）。安装器不会安装它，见 [WhisperX（手动安装）](whisperx-manual.zh-CN.md)。使用 WhisperX 库实现本地音频转录。根据可用硬件（GPU/CPU）优化性能，处理模型下载（具有镜像检查），执行转录和对齐，调整时间戳，并管理 GPU 内存。
+*   `core/asr_backend/whisperX_local.py`: 可选后端（`whisper.backend: whisperx`），用 `uv run start.py --whisperx` 加装，见 [WhisperX（可选）](whisperx-manual.zh-CN.md)。使用 WhisperX 库实现本地音频转录。根据可用硬件（GPU/CPU）优化性能，处理模型下载（具有镜像检查），执行转录和对齐，调整时间戳，并管理 GPU 内存。
 *   `core/asr_backend/elevenlabs_asr.py`: 使用 ElevenLabs 语音转文本 API 实现音频转录，处理音频切片、API 交互、格式转换（ElevenLabs 到类似 Whisper 的格式）和临时文件管理。
-*   `core/_2_asr.py`: 统筹音频准备、可选的人声分离、识别（本地 Qwen3-ASR（默认）、自行安装的 WhisperX 或 ElevenLabs）、按内容寻址的识别结果缓存以及结果导出。
+*   `core/_2_asr.py`: 统筹音频准备、可选的人声分离、识别（本地 Qwen3-ASR（默认）、可选的 WhisperX 或 ElevenLabs）、按内容寻址的识别结果缓存以及结果导出。
 
 **4. 文本处理和翻译模块 (`core`, `core/spacy_utils`):**
 
@@ -57,6 +57,7 @@ Videolingo 是一个高度集成的视频翻译系统，能够自动执行一系
     *   `core/tts_backend/edge_tts.py`: 使用 `edge-tts` 命令行工具的 Microsoft Edge TTS 的接口。
     *   `core/tts_backend/gpt_sovits_tts.py`: 本地 GPT-SoVITS 服务器的接口，包括服务器启动逻辑。
     *   `core/tts_backend/openai_tts.py`: OpenAI 文本转语音 API 的接口。
+    *   `core/tts_backend/voxcpm_tts.py`: ModelBest VoxCPM 流式语音接口，支持可选的逐字稿引导声音克隆。
     *   `core/tts_backend/sf_cosyvoice2.py`: SiliconFlow CosyVoice2 TTS API 的接口，支持参考音频。
     *   `core/tts_backend/sf_fishtts.py`: SiliconFlow Fish TTS API 的接口，支持具有参考音频的预设、自定义和动态语音模式。
     *   `core/tts_backend/fish_audio_tts.py`: Fish Audio 官方 API 的接口，用一段参考克隆视频里的声音，或按 ID 使用固定音色。
@@ -75,7 +76,7 @@ Videolingo 是一个高度集成的视频翻译系统，能够自动执行一系
 *   `core/utils/decorator.py`: 定义可重用的装饰器：`except_handler` 用于向函数添加重试逻辑和错误报告，`check_file_exists` 用于如果输出文件已存在则跳过函数执行。 使用 `rich` 进行格式化的输出。
 *   `core/utils/delete_retry_dubbing.py`: 提供一个函数 (`delete_dubbing_files`) 来清理与配音过程相关的特定中间文件和目录（例如，`dub.wav`、`output_dub.mp4`、`output/audio/segs`）。
 *   `core/utils/onekeycleanup.py`: 实现 `cleanup` 函数，用于将文件从 `output` 目录组织和归档到基于视频名称的结构化的 `history` 目录中。包括文件名清理和强大的文件移动/删除逻辑。
-*   `core/utils/pypi_autochoose.py`: 测试各 PyPI 镜像并返回最快的一个。`installer.py --auto-mirror` 只在本次安装中使用它，不修改 pip 的配置。使用 `rich` 进行 UI。
+*   `network_check.py`: 安装前测试官方源和镜像的延迟与下载速度，推荐较快的一个。由 `installer.py --network` 使用，不修改 pip 的配置。
 *   `core/utils/models.py`: 定义表示整个管道中使用的各种中间文件和输出文件的文件路径的常量。
 *   `core/__init__.py`, `core/asr_backend/__init__.py`, `core/spacy_utils/__init__.py`, `core/st_utils/__init__.py`, `core/tts_backend/__init__.py`: 包初始化文件，定义其各自包/子包的公共接口 (`__all__`)。
 *   `core/__init__.py`: 初始化主 `core` 包，从子包导出关键函数和模块，以便更轻松地访问。

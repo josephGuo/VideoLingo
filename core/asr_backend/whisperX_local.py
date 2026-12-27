@@ -33,9 +33,11 @@ torch.load = _patched_torch_load
 # Now safe to import whisperx and the rest of the application
 # =============================================================================
 import whisperx
+from core.asr_backend.whisper_models import BELLE, effective_model
 from whisperx.audio import load_audio as _whisperx_load_audio, SAMPLE_RATE as _WHISPERX_SR
 from rich import print as rprint
 from core.utils import *
+from core.utils.hf_models import fetch_model
 MODEL_DIR = load_key("model_dir")
 
 
@@ -52,7 +54,7 @@ def resolve_whisper_model(model_name, model_dir):
 
     explicit = Path(model_name)
     project = Path(model_dir) / model_name
-    for directory in (explicit, project):
+    for directory in dict.fromkeys((explicit, project)):
         if directory.is_dir():
             if not _complete_model_directory(directory):
                 raise ValueError(
@@ -73,9 +75,8 @@ def resolve_whisper_model(model_name, model_dir):
             rprint(f'[green]Using cached Whisper model (no Hub lookup): {snapshot}[/green]')
             return snapshot
 
-    rprint('[yellow]No complete Whisper model found locally. Fetching missing files '
-           'from the configured HuggingFace endpoint into the global cache.[/yellow]')
-    snapshot = download_model(model_name)
+    from faster_whisper.utils import _MODELS
+    snapshot = fetch_model(_MODELS.get(model_name, model_name), required=("config.json", "model.bin", "tokenizer.json"))
     if not _complete_model_directory(snapshot):
         raise RuntimeError('Downloaded Whisper model is incomplete')
     rprint(f'[green]Whisper model files ready: {snapshot}[/green]')
@@ -98,17 +99,11 @@ def transcribe_audio(raw_audio_file, vocal_audio_file, start, end):
         rprint(f"[cyan]📦 Batch size:[/cyan] {batch_size}, [cyan]⚙️ Compute type:[/cyan] {compute_type}")
     rprint(f"[green]▶️ Starting WhisperX for segment {start:.2f}s to {end:.2f}s...[/green]")
     
-    if WHISPER_LANGUAGE == 'zh':
-        model_name = "Huan69/Belle-whisper-large-v3-zh-punct-fasterwhisper"
-        local_model = Path(MODEL_DIR) / "Belle-whisper-large-v3-zh-punct-fasterwhisper"
+    model_name = effective_model(load_key_or('whisper.model', None), WHISPER_LANGUAGE)
+    if model_name == BELLE:
+        local_model = Path(MODEL_DIR) / Path(BELLE).name
         if local_model.is_dir():
             model_name = str(local_model.resolve())
-    else:
-        model_name = load_key("whisper.model")
-        if "turbo" in str(model_name).lower():
-            # turbo loops on repeated words in this pipeline, so it is rewritten.
-            rprint("[yellow]large-v3-turbo repeats itself in this pipeline; using large-v3 instead.[/yellow]")
-            model_name = "large-v3"
     model_name = resolve_whisper_model(model_name, MODEL_DIR)
 
     vad_options = {"vad_onset": 0.500,"vad_offset": 0.363}
@@ -159,7 +154,11 @@ def transcribe_audio(raw_audio_file, vocal_audio_file, start, end):
     # -------------------------
     align_start_time = time.time()
     # Align timestamps using vocal audio
-    model_a, metadata = whisperx.load_align_model(language_code=result["language"], device=device)
+    # Languages without a torchaudio aligner use one from Hugging Face
+    from whisperx.alignment import DEFAULT_ALIGN_MODELS_HF, DEFAULT_ALIGN_MODELS_TORCH
+    aligner = None if detected_language in DEFAULT_ALIGN_MODELS_TORCH else DEFAULT_ALIGN_MODELS_HF.get(detected_language)
+    model_a, metadata = whisperx.load_align_model(
+        language_code=detected_language, device=device, model_name=fetch_model(aligner) if aligner else None)
     result = whisperx.align(result["segments"], model_a, metadata, vocal_audio_segment, device, return_char_alignments=False)
     result["language"] = detected_language
     align_time = time.time() - align_start_time

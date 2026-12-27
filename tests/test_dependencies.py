@@ -6,15 +6,25 @@ import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
+from types import SimpleNamespace
 import wave
 
 import pytest
+
+from network_check import Sources
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('installer', ROOT / 'installer.py')
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
+
+
+@pytest.fixture(autouse=True)
+def without_uv(monkeypatch):
+    """The commands are compared in pip's form; test_setup_network.py covers the ones of uv."""
+    monkeypatch.setattr(installer.package_manager, 'find_uv', lambda: None)
 
 
 @pytest.mark.parametrize('cuda,tag', [((13, 4),'cu128'), ((12, 8),'cu128'), ((12, 6),'cu126'), (None,'cu126')])
@@ -25,7 +35,7 @@ def test_cuda_index(monkeypatch, cuda, tag):
 
 @pytest.mark.parametrize('output', ['CUDA Version: 13.3', 'CUDA UMD Version: 13.3'])
 def test_driver_cuda_output_formats(monkeypatch, output):
-    monkeypatch.setattr(installer.subprocess, 'run', lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=output))
+    monkeypatch.setattr(installer, 'nvidia_smi', lambda: output)
     assert installer.detect_cuda_version_from_smi() == (13, 3)
 
 
@@ -43,7 +53,7 @@ def test_requirements_exclude_staged_torch():
     names = {installer.requirement_name(r) for r in installer.read_base_requirements()}
     assert not names.intersection({'torch', 'torchaudio', 'torchvision'})
     assert {'qwen-asr', 'mlx-audio', 'spacy'} <= names
-    # WhisperX is a manual install, not an installer option, and is documented separately.
+    # WhisperX is optional and has its own installer step.
     assert not names.intersection({'whisperx', 'torchcodec', 'pyannote-audio', 'ctranslate2'})
     assert not names.intersection({'moviepy', 'replicate', 'resampy'})
 
@@ -80,7 +90,7 @@ def test_qwen_asr_requirements_follow_platform(monkeypatch, system, machine, eng
 
 @pytest.mark.parametrize('system,machine,release,expected', [
     ('Darwin', 'x86_64', '13.6', None),
-    ('Darwin', 'ppc', '13.6', 'Unsupported macOS CPU architecture'),
+    ('Darwin', 'ppc', '13.6', 'Unsupported Mac processor'),
     ('Darwin', 'arm64', '13.6.1', 'macOS 14 or newer'),
     ('Darwin', 'arm64', '14.5', None),
     ('Darwin', 'arm64', '26.0', None),
@@ -107,11 +117,11 @@ def test_install_all_stops_before_pip_on_unsupported_platform(monkeypatch, capsy
 def test_install_state_records_only_successful_setup(tmp_path, monkeypatch, health_status, has_install_state):
     monkeypatch.setattr(installer, 'STATE_FILE', tmp_path / '.videolingo-install.json')
     monkeypatch.setattr(installer, 'unsupported_platform', lambda: None)
-    for name in ('install_bootstrap', 'maybe_configure_mirror', 'install_torch',
-                 'install_base_requirements', 'install_spacy', 'install_project_metadata',
+    for name in ('choose_package_sources', 'install_bootstrap', 'install_torch',
+                 'install_base_requirements', 'install_project_metadata',
                  'install_linux_noto_fonts', 'print_asr_summary', 'print_storage_report'):
-        monkeypatch.setattr(installer, name, lambda *args, **kwargs: None)
-    monkeypatch.setattr(installer, 'check_ffmpeg', lambda: True)
+        monkeypatch.setattr(installer, name, lambda *args, **kwargs: Sources())
+    monkeypatch.setattr(installer, 'prepare_ffmpeg', lambda: True)
     monkeypatch.setattr(installer, 'health_check', lambda **kwargs: health_status)
 
     args = installer.build_parser().parse_args(['--skip-demucs'])
@@ -119,31 +129,63 @@ def test_install_state_records_only_successful_setup(tmp_path, monkeypatch, heal
     assert installer.STATE_FILE.exists() is has_install_state
 
 
-def test_auto_mirror_is_scoped_to_this_install(monkeypatch):
-    import sys, types
-    url = 'https://mirror.example/simple'
-    module = types.SimpleNamespace(main=lambda: url)
-    monkeypatch.setitem(sys.modules, 'core.utils.pypi_autochoose', module)
-    monkeypatch.setenv('PIP_INDEX_URL', 'placeholder')  # records the original state so teardown restores it
-    monkeypatch.delenv('PIP_INDEX_URL')
-    calls = []
-    monkeypatch.setattr(installer.subprocess, 'run', lambda *a, **k: calls.append(a))
-    installer.maybe_configure_mirror(True)
-    assert installer.os.environ['PIP_INDEX_URL'] == url
-    assert calls == []  # no `pip config set`: the user's pip configuration is untouched
-    source = (ROOT / 'core' / 'utils' / 'pypi_autochoose.py').read_text(encoding='utf-8')
-    assert 'pip", "config' not in source and 'subprocess' not in source
+@pytest.mark.parametrize('flags,mode', [
+    (['--auto-mirror'], 'auto'), (['--network', 'ask'], 'ask'), (['--network', 'mirror', '--auto-mirror'], 'mirror'),
+])
+@pytest.mark.parametrize('ready', [False, True])
+def test_installed_torch_is_not_tested_for_a_source(monkeypatch, flags, mode, ready):
+    monkeypatch.setattr(installer, 'torch_ready', lambda backend: ready)
+    monkeypatch.setattr(installer, 'torch_index', lambda backend: installer.TORCH_INDEX + '/cu128')
+    monkeypatch.setattr(installer.package_manager, 'has_custom_index', lambda: False)
+    calls, saved, sources = [], [], Sources('https://mirror.example/simple', None)
+    monkeypatch.setattr(installer, 'choose_sources', lambda *args: calls.append(args) or sources)
+    monkeypatch.setattr(installer.package_manager, 'load_sources', lambda: {'PyPI': None})
+    monkeypatch.setattr(installer.package_manager, 'save_sources', saved.append)
+    assert installer.choose_package_sources(installer.build_parser().parse_args(flags)) is sources
+    assert calls == [(mode, None if ready else 'cu128', '2.8.0', False, {'PyPI': None})]
+    assert saved == [{'PyPI': sources.pypi} if ready else {'PyPI': sources.pypi, 'PyTorch': None}]
 
 
-def test_auto_mirror_off_or_unreachable_leaves_index_alone(monkeypatch):
-    import sys, types
-    monkeypatch.setitem(sys.modules, 'core.utils.pypi_autochoose', types.SimpleNamespace(main=lambda: None))
-    monkeypatch.setenv('PIP_INDEX_URL', 'placeholder')  # records the original state so teardown restores it
-    monkeypatch.delenv('PIP_INDEX_URL')
-    installer.maybe_configure_mirror(False)
-    installer.maybe_configure_mirror(True)
-    assert 'PIP_INDEX_URL' not in installer.os.environ
+def test_official_sources_are_the_default(monkeypatch):
+    monkeypatch.setattr(installer, 'choose_sources', lambda *args: pytest.fail('must not test the network'))
+    assert installer.choose_package_sources(installer.build_parser().parse_args([])) == Sources()
 
+
+def _distributions(monkeypatch, packages):
+    """packages: name -> requirements"""
+    class Metadata(dict):
+        def get_all(self, name): return ['server'] if name == 'Provides-Extra' else None
+
+    dists = [type('Dist', (), {'metadata': Metadata(Name=name), 'requires': requires, 'version': '1.0'})()
+             for name, requires in packages.items()]
+    monkeypatch.setattr(installer.metadata, 'distributions', lambda: dists)
+    monkeypatch.setattr(installer, 'package_version', lambda name: '1.0' if name in packages else None)
+
+
+@pytest.mark.parametrize('project_environment', [True, False])
+def test_only_packages_dropped_by_videolingo_are_removed(monkeypatch, tmp_path, project_environment):
+    root = tmp_path.resolve()
+    monkeypatch.setattr(installer, 'ROOT', root)
+    monkeypatch.setattr(installer.sys, 'prefix', str(root / '.venv' if project_environment else root / 'shared'))
+    monkeypatch.setattr(installer, 'read_base_requirements', lambda: ['streamlit>=1', 'uvicorn; sys_platform == "win32"'])
+    _distributions(monkeypatch, {
+        'streamlit': ['Shared_Lib>=2'], 'shared-lib': [], 'uvicorn': ['websockets; extra == "server"'], 'websockets': [],
+        'old-tool': ['old-lib', 'shared-lib'], 'old-lib': [], 'my-own-package': ['plugin-lib'], 'torch': [], 'pip': [],
+        'plugin-lib': ['inner-lib'], 'inner-lib': [],
+    })
+    monkeypatch.setattr(installer, 'load_state', lambda: {
+        'packages': ['streamlit', 'shared-lib', 'uvicorn', 'websockets', 'old-tool', 'old-lib', 'already-gone',
+                     'plugin-lib', 'inner-lib']})
+    removed = []
+    monkeypatch.setattr(installer.package_manager, 'uninstall', lambda packages, run: removed.extend(packages))
+    installer.remove_dropped_packages()
+    log = root / 'logs' / 'removed-packages.txt'
+    if project_environment:
+        assert removed == ['old-lib', 'old-tool']
+        assert log.read_text(encoding='utf-8').splitlines()[1:] == ['old-lib==1.0', 'old-tool==1.0']
+    else:
+        assert not removed and not log.exists()
+    assert 'my-own-package' not in installer.needed_packages()
 
 def test_storage_report_lists_shared_models_without_writing(tmp_path, monkeypatch, capsys):
     hub = tmp_path / 'hf' / 'hub'
@@ -173,7 +215,7 @@ def test_storage_report_explains_empty_cache(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv('VIDEOLINGO_FFMPEG_DIR', raising=False)
     installer.print_storage_report()
     out = capsys.readouterr().out
-    assert 'set HF_HOME' in out and 'managed copy' in out
+    assert 'set HF_HOME' in out and str(installer.ffmpeg_folder()) in out
     assert not (tmp_path / 'missing').exists()
 
 
@@ -201,7 +243,7 @@ def test_storage_report_survives_ffmpeg_print_error(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(installer.os.environ, 'get', get)
     installer.print_storage_report()
     out = capsys.readouterr().out
-    assert 'FFmpeg: unavailable (cannot read env)' in out
+    assert 'FFmpeg: cannot read env' in out
 
 
 def _apple_silicon(monkeypatch, apple=True):
@@ -223,7 +265,7 @@ def test_whisperx_removed_before_mlx_install(monkeypatch, apple, installed, remo
     monkeypatch.setattr(installer, 'health_check', lambda **kwargs: 1)
     events = []
     monkeypatch.setattr(installer, 'run', lambda cmd, **kwargs: events.append(('run', cmd)))
-    monkeypatch.setattr(installer, 'pip_install', lambda packages, **kwargs: events.append(('pip', packages)))
+    monkeypatch.setattr(installer, 'install_packages', lambda packages, **kwargs: events.append(('pip', packages)))
     installer.install_base_requirements()
     if removed:
         assert events[0] == ('run', [installer.sys.executable, '-m', 'pip', 'uninstall', '-y', *removed])
@@ -278,10 +320,10 @@ def test_stale_project_metadata_refreshed_before_sync(monkeypatch, previous, ins
     monkeypatch.setattr(installer, 'requirements_hash', lambda: 'same')
     monkeypatch.setattr(installer, 'health_check', lambda **kwargs: 1)
     calls = []
-    monkeypatch.setattr(installer, 'pip_install', lambda packages, **kwargs: calls.append((packages, kwargs)))
+    monkeypatch.setattr(installer, 'install_packages', lambda packages, **kwargs: calls.append((packages, kwargs)))
     installer.install_base_requirements(upgrade=upgrade)
     if refreshed:
-        assert calls[0] == (['-e', str(installer.ROOT)], {'retries': 1, 'extra_args': ['--no-deps']})
+        assert calls[0] == (['-e', str(installer.ROOT)], {'index': None, 'options': ['--no-deps']})
     assert len(calls) == 1 + refreshed
     assert calls[-1][0] == installer.read_base_requirements()
 
@@ -295,13 +337,180 @@ def test_health_check_rejects_whisperx_next_to_mlx(monkeypatch, capsys):
     assert 'separate environment for WhisperX' in capsys.readouterr().out
 
 
-def test_installer_has_no_whisperx_stage():
-    source = (ROOT / 'installer.py').read_text(encoding='utf-8')
-    setup = (ROOT / 'setup_env.py').read_text(encoding='utf-8')
-    assert not hasattr(installer, 'install_whisperx')
-    assert '--with-whisperx' not in source and '/7]' not in source
-    assert '--local-whisperx' not in source and '--local-whisperx' not in setup
-    assert not (ROOT / 'requirements-whisperx.txt').exists()
+def _load_script(name):
+    script_spec = importlib.util.spec_from_file_location(name, ROOT / f'{name}.py')
+    module = importlib.util.module_from_spec(script_spec)
+    script_spec.loader.exec_module(module)
+    return module
+
+
+def _stub_install(monkeypatch, tmp_path):
+    monkeypatch.setattr(installer, 'STATE_FILE', tmp_path / '.videolingo-install.json')
+    monkeypatch.setattr(installer, 'unsupported_platform', lambda: None)
+    for name in ('choose_package_sources', 'install_bootstrap', 'install_torch', 'install_base_requirements',
+                 'install_demucs', 'install_project_metadata', 'install_linux_noto_fonts',
+                 'remove_dropped_packages', 'print_asr_summary', 'print_storage_report'):
+        monkeypatch.setattr(installer, name, lambda *args, **kwargs: Sources('https://mirror.example/simple'))
+    monkeypatch.setattr(installer, 'prepare_ffmpeg', lambda: True)
+    monkeypatch.setattr(installer, 'health_check', lambda **kwargs: 0)
+
+
+@pytest.mark.parametrize('flags,installed,expected', [
+    ([], None, 0), (['--whisperx'], None, 1), ([], '3.8.6', 0), (['--upgrade'], '3.8.6', 1), (['--upgrade'], None, 0),
+])
+def test_whisperx_is_installed_only_on_request(monkeypatch, tmp_path, flags, installed, expected):
+    _stub_install(monkeypatch, tmp_path)
+    monkeypatch.setattr(installer, 'whisperx_unsupported', lambda: None)
+    monkeypatch.setattr(installer, 'package_version', lambda name: installed if name == 'whisperx' else '1.0')
+    calls = []
+    # Its failure must not break the default install.
+    monkeypatch.setattr(installer, 'install_whisperx', lambda index: calls.append(index) and False)
+    assert installer.install_all(installer.build_parser().parse_args(flags)) == 0
+    assert calls == ['https://mirror.example/simple'] * expected
+
+
+def test_whisperx_install_keeps_the_default_packages(monkeypatch):
+    monkeypatch.setattr(installer, 'whisperx_unsupported', lambda: None)
+    monkeypatch.setattr(installer, 'package_version', lambda name: '2.8.0+cu128')
+    seen = {}
+
+    def install(packages, retries, index, upgrade, options):
+        assert upgrade and options[0] == '--constraint'
+        seen.update(packages=packages, constraints=Path(options[1]).read_text(encoding='utf-8').splitlines())
+
+    monkeypatch.setattr(installer, 'install_packages', install)
+    assert installer.install_whisperx()
+    assert 'whisperx>=3.8.6' in seen['packages']  # no upper bound: the newest release that fits
+    assert 'torch==2.8.0+cu128' in seen['constraints']
+    assert any(line.startswith('transformers') and '<5' in line for line in seen['constraints'])
+
+
+@pytest.mark.parametrize('apple,intel', [(True, False), (False, True)])
+def test_whisperx_is_refused_on_macs(monkeypatch, capsys, apple, intel):
+    monkeypatch.setattr(installer, 'apple_silicon', lambda: apple)
+    monkeypatch.setattr(installer, 'intel_mac', lambda: intel)
+    monkeypatch.setattr(installer, 'install_packages', lambda *a, **k: pytest.fail('nothing may be installed'))
+    assert not installer.install_whisperx()
+    assert 'Warning: WhisperX' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('flags,tty,answer,expected', [
+    ([], True, 'y', True), ([], True, '', False), (['--yes', '--ask-whisperx'], True, 'y', True),
+    (['--yes', '--ask-whisperx'], False, None, False), (['--yes'], True, None, False),
+    (['--yes', '--whisperx'], True, None, True),
+])
+def test_setup_asks_about_whisperx_only_at_a_terminal(monkeypatch, flags, tty, answer, expected):
+    setup = _load_script('setup_env')
+    monkeypatch.setattr(setup.platform, 'system', lambda: 'Windows')
+    monkeypatch.setattr(setup.sys, 'stdin', type('Stdin', (), {'isatty': lambda self: tty})())
+    monkeypatch.setattr('builtins.input', lambda prompt: pytest.fail('must not prompt') if answer is None else answer)
+    calls = []
+    monkeypatch.setattr(setup, 'run', lambda cmd, **kwargs: calls.append(cmd))
+    args = setup.build_parser().parse_args(flags)
+    setup.ask_whisperx(args)
+    setup.run_installer(Path('/example/bin/python'), args)
+    assert ('--whisperx' in calls[0]) is expected
+
+
+@pytest.mark.parametrize('existing,flags,expected', [
+    (False, [], ['--ask-whisperx']), (False, ['--whisperx'], ['--whisperx']),
+    (True, [], None), (True, ['--whisperx'], ['--whisperx']),
+])
+def test_start_passes_the_whisperx_choice_on(monkeypatch, tmp_path, existing, flags, expected):
+    start = _load_script('start')
+    monkeypatch.setattr(start, 'configure_utf8_console', lambda: None)
+    monkeypatch.setattr(start, 'LOCAL_VENV', tmp_path)
+    monkeypatch.setattr(start, 'SHARED_VENV', tmp_path / 'none')
+    monkeypatch.delenv('CONDA_DEFAULT_ENV', raising=False)
+    monkeypatch.setattr(start, 'python_version_ok', lambda exe: existing and exe == start.venv_python(tmp_path))
+    monkeypatch.setattr(start, 'is_healthy', lambda exe: True)
+    calls = []
+    monkeypatch.setattr(start.subprocess, 'run', lambda cmd, **kwargs: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+    monkeypatch.setattr(start.sys, 'argv', ['start.py', *flags])
+    assert start.main() == 0
+    assert calls[-1][1:] == ['-m', 'streamlit', 'run', 'st.py']
+    install = [cmd for cmd in calls if 'setup_env.py' in cmd or 'installer.py' in cmd]
+    assert [cmd[-len(expected):] for cmd in install] == [expected] if expected else not install
+    monkeypatch.setattr(start.sys, 'argv', ['start.py', '--check', '--whisperx'])
+    with pytest.raises(SystemExit):
+        start.main()
+
+
+def test_whisperx_model_list(monkeypatch):
+    from core.asr_backend import whisper_models as models
+
+    files = [{'rfilename': name} for name in ('config.json', 'model.bin', 'tokenizer.json')]
+    pages = iter([
+        [{'id': 'Systran/faster-whisper-large-v4', 'downloads': 5, 'siblings': files},
+         {'id': 'Systran/faster-whisper-small.en', 'downloads': 4, 'siblings': files}],
+        [{'id': 'someone/whisper-hindi-ct2', 'downloads': 9, 'siblings': files},
+         {'id': 'someone/whisper-large-v3-turbo-ct2', 'downloads': 8, 'siblings': files},
+         {'id': 'someone/whisper-incomplete', 'downloads': 7, 'siblings': files[:1]}],
+    ])
+
+    class Response:
+        def raise_for_status(self): pass
+        def json(self): return next(pages)
+
+    urls = []
+    monkeypatch.setenv('HF_ENDPOINT', 'https://mirror.example/')
+    monkeypatch.setattr(models.requests, 'get', lambda url, **kwargs: urls.append(url) or Response())
+    found = models.fetch_models()
+    # Unknown Systran releases keep their repo id so faster_whisper.download_model accepts them.
+    assert found == ['someone/whisper-hindi-ct2', 'someone/whisper-large-v3-turbo-ct2',
+                     'Systran/faster-whisper-large-v4', 'small.en']
+    assert set(urls) == {'https://mirror.example/api/models'}
+    options = models.model_options('large-v3', 'de', [*found, 'distil-large-v3'])
+    assert options[0] == 'large-v3' and {'Systran/faster-whisper-large-v4', 'someone/whisper-hindi-ct2'} <= set(options)
+    assert not [name for name in options if 'turbo' in name or models.english_only(name)]
+    assert 'small.en' in models.model_options('large-v3', 'en', ['small.en'])
+    assert models.model_options('large-v3-turbo', 'de')[0] == 'large-v3'
+    assert 'small.en' not in models.model_options('small.en', 'de')
+    assert models.effective_model('distil-large-v3', 'auto') == 'large-v3'
+    assert models.effective_model('Systran/faster-distil-whisper-large-v3', 'fr') == 'large-v3'
+    assert models.effective_model('someone/whisper-large-v3-french-distil', 'fr') == 'someone/whisper-large-v3-french-distil'
+    assert models.effective_model('small.en', 'en') == 'small.en'
+
+
+def test_whisperx_model_list_falls_back_to_the_mirror(monkeypatch):
+    from core.asr_backend import whisper_models as models
+
+    asked = []
+
+    def get(url, **kwargs):
+        asked.append(url)
+        if url.startswith(models.OFFICIAL):
+            raise models.requests.ConnectionError('blocked')
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: [])
+
+    monkeypatch.delenv('HF_ENDPOINT', raising=False)
+    monkeypatch.setattr(models.requests, 'get', get)
+    assert models.fetch_models() == []
+    assert asked == [f'{models.OFFICIAL}/api/models'] + [f'{models.MIRROR}/api/models'] * 2
+
+
+def test_whisperx_sidebar_checks_and_saves_the_model(monkeypatch, tmp_path):
+    from streamlit.testing.v1 import AppTest
+    from core.asr_backend import whisper_models
+    from core.utils import config_utils
+
+    config = tmp_path / 'config.yaml'
+    data = config_utils.yaml.load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
+    data['whisper'].update(backend='whisperx', language='en')
+    with config.open('w', encoding='utf-8') as output:
+        config_utils.yaml.dump(data, output)
+    monkeypatch.setattr(config_utils, 'CONFIG_PATH', str(config))
+    monkeypatch.setattr(whisper_models, 'fetch_models', lambda: ['someone/whisper-new'])
+
+    app = AppTest.from_file(ROOT / 'st.py', default_timeout=60).run()
+    assert not app.exception
+    model = next(item for item in app.selectbox if item.value == 'large-v3')
+    assert 'someone/whisper-new' not in model.options
+    app = app.button(key='whisperx_check_models').click().run()
+    model = next(item for item in app.selectbox if item.value == 'large-v3')
+    app = model.set_value('someone/whisper-new').run()
+    assert not app.exception
+    assert config_utils.yaml.load(config.read_text(encoding='utf-8'))['whisper']['model'] == 'someone/whisper-new'
 
 
 def test_cpu_torch_repaired_on_gpu(monkeypatch):
@@ -312,10 +521,10 @@ def test_cpu_torch_repaired_on_gpu(monkeypatch):
     monkeypatch.setattr(installer, 'detect_nvidia_gpu', lambda: True)
     monkeypatch.setattr(installer, 'detect_torch_index', lambda: installer.TORCH_INDEX + '/cu128')
     calls = []
-    monkeypatch.setattr(installer, 'pip_install', lambda packages, **kwargs: calls.append((packages, kwargs)))
+    monkeypatch.setattr(installer, 'install_packages', lambda packages, **kwargs: calls.append((packages, kwargs)))
     installer.install_torch()
     assert calls and 'torchvision==0.23.0' in calls[0][0]
-    assert '--force-reinstall' in calls[0][1]['extra_args']
+    assert calls[0][1]['reinstall'] == ['torch', 'torchaudio', 'torchvision']
 
 
 @pytest.mark.parametrize('backend', ['cu126', 'cu128', 'cpu'])
@@ -324,17 +533,17 @@ def test_explicit_backend_without_gpu(monkeypatch, backend):
     monkeypatch.setattr(installer, 'detect_nvidia_gpu', lambda: pytest.fail('Explicit build must not probe GPU'))
     monkeypatch.setattr(installer.platform, 'system', lambda: 'Linux')
     calls = []
-    monkeypatch.setattr(installer, 'pip_install', lambda packages, **kwargs: calls.append((packages, kwargs)))
+    monkeypatch.setattr(installer, 'install_packages', lambda packages, **kwargs: calls.append((packages, kwargs)))
     installer.install_torch(backend=backend)
     assert calls[0][0] == ['torch==2.8.0', 'torchaudio==2.8.0', 'torchvision==0.23.0']
-    assert installer.TORCH_INDEX + '/' + backend in calls[0][1]['extra_args']
+    assert calls[0][1]['index'] == installer.TORCH_INDEX + '/' + backend
 
 
 def test_mixed_cuda_builds_are_repaired(monkeypatch):
     versions = {'torch': '2.8.0+cu128', 'torchaudio': '2.8.0+cu126', 'torchvision': '0.23.0+cu128'}
     monkeypatch.setattr(installer, 'package_version', versions.get)
     calls = []
-    monkeypatch.setattr(installer, 'pip_install', lambda *args, **kwargs: calls.append(args))
+    monkeypatch.setattr(installer, 'install_packages', lambda *args, **kwargs: calls.append(args))
     installer.install_torch(backend='cu128')
     assert len(calls) == 1
 
@@ -349,7 +558,7 @@ def test_plain_macos_cpu_versions_are_reused(monkeypatch, machine, torch_version
     monkeypatch.setattr(installer, 'detect_nvidia_gpu', lambda: pytest.fail('macOS uses CPU/MLX, not CUDA'))
     versions = {'torch': torch_version, 'torchaudio': torch_version, 'torchvision': vision_version}
     monkeypatch.setattr(installer, 'package_version', versions.get)
-    monkeypatch.setattr(installer, 'pip_install', lambda *args, **kwargs: pytest.fail('Compatible packages should be reused'))
+    monkeypatch.setattr(installer, 'install_packages', lambda *args, **kwargs: pytest.fail('Compatible packages should be reused'))
     installer.install_torch()
 
 
@@ -358,7 +567,7 @@ def test_intel_mac_skips_optional_demucs_without_building_sphn(monkeypatch, caps
     monkeypatch.setattr(installer.platform, 'system', lambda: 'Darwin')
     monkeypatch.setattr(installer.platform, 'machine', lambda: 'x86_64')
     monkeypatch.setattr(installer, 'package_version', lambda _: None)
-    monkeypatch.setattr(installer, 'soft_pip_install', lambda *a, **k: pytest.fail('sphn would need a local build'))
+    monkeypatch.setattr(installer, 'install_optional', lambda *a, **k: pytest.fail('sphn would need a local build'))
     if required:
         with pytest.raises(RuntimeError, match='sphn'):
             installer.install_demucs(require=True)
@@ -433,8 +642,7 @@ def test_health_check_auto_gpu_accepts_only_cu126_cu128(monkeypatch, capsys, bui
     assert installer.health_check(check_state=False, torch_backend='auto') == expected
     output = capsys.readouterr().out
     if not set(builds) <= {'cu126', 'cu128'}:
-        assert 'auto accepts only cu126/cu128' in output
-        assert f"detected builds: {', '.join(sorted(set(builds)))}" in output
+        assert f"({', '.join(sorted(set(builds)))}) is not cu126 or cu128" in output
 
 
 def test_health_check_requires_platform_qwen_package(monkeypatch, capsys):
@@ -469,6 +677,14 @@ def test_leftover_whisperx_does_not_block_qwen(monkeypatch):
     _patch_health_environment(monkeypatch, dict(_requirement_versions(('', '', '')), whisperx='3.8.6'))
     monkeypatch.setattr(installer.subprocess, 'run', lambda *a, **k: pytest.fail('Qwen must not probe TorchCodec'))
     assert installer.health_check(quiet=True, torch_backend='cpu') == 0
+
+
+def test_selected_whisperx_that_is_missing_does_not_block_the_app(monkeypatch, capsys):
+    _patch_health_environment(monkeypatch, _requirement_versions(('', '', '')))
+    monkeypatch.setattr(installer, 'whisperx_selected', lambda: True)
+    monkeypatch.setattr(installer.subprocess, 'run', lambda *a, **k: pytest.fail('nothing to probe'))
+    assert installer.health_check(torch_backend='cpu') == 0
+    assert 'uv run start.py --whisperx' in capsys.readouterr().out
 
 
 def test_missing_ffmpeg_is_reported_without_downloading(monkeypatch, capsys):
@@ -509,8 +725,7 @@ def test_whisperx_audio_probe_result(monkeypatch, capsys, returncode):
     assert len(calls) == 1
     output = capsys.readouterr().out
     if returncode:
-        assert 'WhisperX audio runtime check failed' in output
-        assert 'managed FFmpeg installation' in output
+        assert 'WhisperX does not work' in output
         assert 'missing optional dependency' in output
     else:
         assert 'ERROR:' not in output
@@ -528,7 +743,7 @@ def test_whisperx_audio_probe_exception_is_an_error(monkeypatch, capsys, error):
     monkeypatch.setattr(installer.subprocess, 'run', probe)
     assert installer.health_check(check_state=True, torch_backend='cpu') == 1
     output = capsys.readouterr().out
-    assert 'WhisperX audio runtime check failed' in output
+    assert 'WhisperX does not work' in output
     assert str(error) in output
 
 
@@ -606,6 +821,8 @@ def test_setup_recreation_confirmation(monkeypatch, tmp_path, yes):
     removed, commands, prompts = [], [], []
     monkeypatch.setattr(setup.shutil, 'rmtree', lambda path, **kw: removed.append(path))
     monkeypatch.setattr(setup, 'run', lambda cmd, **kw: commands.append(cmd))
+    monkeypatch.setattr(setup, 'ensure_pip', lambda python: commands.append('pip'))
+    monkeypatch.setattr(setup, 'find_uv', lambda: 'uv')
     def answer(prompt):
         assert not yes, '--yes must not prompt'
         prompts.append(prompt)
@@ -614,7 +831,7 @@ def test_setup_recreation_confirmation(monkeypatch, tmp_path, yes):
     if yes:
         assert setup.create_venv(tmp_path, yes=args.yes) == setup.venv_python(tmp_path)
         assert removed == [tmp_path]
-        assert commands == [['uv', 'venv', '--seed', '--python', setup.PYTHON_VERSION, str(tmp_path)]]
+        assert commands == [['uv', 'venv', '--python', setup.PYTHON_VERSION, str(tmp_path)], 'pip']
         assert not prompts
     else:
         with pytest.raises(SystemExit, match='Cancelled'):
@@ -623,16 +840,58 @@ def test_setup_recreation_confirmation(monkeypatch, tmp_path, yes):
         assert not removed and not commands
 
 
+@pytest.mark.parametrize('has_pip,has_ensurepip,expected', [
+    (True, True, []), (False, True, ['ensurepip']), (False, False, ['ensurepip', 'uv']),
+])
+def test_setup_adds_missing_pip_without_pypi(monkeypatch, has_pip, has_ensurepip, expected):
+    setup_spec = importlib.util.spec_from_file_location('setup_env', ROOT / 'setup_env.py')
+    setup = importlib.util.module_from_spec(setup_spec)
+    setup_spec.loader.exec_module(setup)
+    used = []
+
+    def run(cmd, check=False, **kwargs):
+        if cmd[1:3] == ['-m', 'pip']:
+            return subprocess.CompletedProcess(cmd, 0 if has_pip else 1)
+        used.append('uv' if cmd[0] == 'uv' else cmd[2])
+        if cmd[0] != 'uv' and not has_ensurepip:
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(setup.subprocess, 'run', run)
+    monkeypatch.setattr(setup, 'find_uv', lambda: 'uv')
+    setup.ensure_pip(Path('/example/bin/python'))
+    assert used == expected
+
+
+@pytest.mark.parametrize('mirror,mirror_works,expected', [
+    (False, True, ['official']), (True, True, ['mirror']), (True, False, ['mirror', 'official']),
+])
+def test_torch_mirror_falls_back_to_the_official_index(monkeypatch, mirror, mirror_works, expected):
+    monkeypatch.setattr(installer.platform, 'system', lambda: 'Linux')
+    used = []
+
+    def install(packages, index, reinstall, **kwargs):
+        used.append({'https://mirror.example/whl/cu128': 'mirror', installer.TORCH_INDEX + '/cu128': 'official'}[index])
+        if used[-1] == 'mirror' and not mirror_works:
+            raise subprocess.CalledProcessError(1, 'uv')
+
+    monkeypatch.setattr(installer, 'install_packages', install)
+    installer.install_torch(force=True, backend='cu128', mirror='https://mirror.example/whl' if mirror else None)
+    assert used == expected
+
 def test_setup_forwards_launch_and_backend(monkeypatch):
     setup_spec = importlib.util.spec_from_file_location('setup_env', ROOT / 'setup_env.py')
     setup = importlib.util.module_from_spec(setup_spec)
     setup_spec.loader.exec_module(setup)
     calls = []
     monkeypatch.setattr(setup, 'run', lambda cmd, **kwargs: calls.append(cmd))
-    args = setup.build_parser().parse_args(['--torch-backend', 'cu126', '--launch'])
+    args = setup.build_parser().parse_args(['--torch-backend', 'cu126', '--network', 'ask', '--launch'])
     setup.run_installer(Path('/example/bin/python'), args)
     assert calls[0][calls[0].index('--torch-backend') + 1] == 'cu126'
+    assert calls[0][calls[0].index('--network') + 1] == 'ask'
     assert '--launch' in calls[0]
+    # installer.py accepts exactly what setup_env.py passes on.
+    assert installer.build_parser().parse_args(calls[0][2:]).network == 'ask'
     assert 'installer.py' == Path(calls[0][1]).name
 
 
@@ -654,6 +913,133 @@ def test_homepage():
     from streamlit.testing.v1 import AppTest
     app = AppTest.from_file(ROOT / 'st.py', default_timeout=60).run()
     assert not app.exception
+
+
+def test_voxcpm_mode_selector_shows_three_distinct_choices(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import yaml
+
+    config = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config["tts_method"] = "voxcpm"
+    config["display_language"] = "en"
+    config["voxcpm"]["api_key"] = ""
+    config["voxcpm"].pop("model_id", None)
+    config["voxcpm"]["mode"] = "clone"
+    config["voxcpm"]["prompt_text"] = ""
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(config, allow_unicode=True), encoding="utf-8"
+    )
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "logo.png").write_bytes((ROOT / "docs" / "logo.png").read_bytes())
+    shutil.copytree(ROOT / "translations", tmp_path / "translations")
+    monkeypatch.chdir(tmp_path)
+
+    app = AppTest.from_file(ROOT / "st.py", default_timeout=60).run()
+    assert not app.exception
+    mode = next(item for item in app.segmented_control if item.label == "VoxCPM Mode")
+    model_id = next(item for item in app.text_input if item.label == "VoxCPM Model ID")
+    assert model_id.value == "VoxCPM2"
+    assert mode.options == ["Default Voice", "Voice Clone", "High Fidelity"]
+    assert mode.value == "clone"
+    assert any(item.label == "Reference audio" for item in app.file_uploader)
+    assert not any(item.label == "Matching transcript" for item in app.text_area)
+
+    mode.set_value("high_fidelity").run()
+    assert not app.exception
+    assert any(item.label == "Reference audio" for item in app.file_uploader)
+    assert any(item.label == "Matching transcript" for item in app.text_area)
+
+    mode = next(item for item in app.segmented_control if item.label == "VoxCPM Mode")
+    mode.set_value("default").run()
+    assert not app.exception
+    assert not any(item.label == "Reference audio" for item in app.file_uploader)
+    assert not any(item.label == "Matching transcript" for item in app.text_area)
+
+
+def test_voxcpm_clear_reference_resets_transcript(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import yaml
+
+    config = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config["tts_method"] = "voxcpm"
+    config["display_language"] = "en"
+    config["voxcpm"]["mode"] = "high_fidelity"
+    config["voxcpm"]["prompt_text"] = "Old transcript"
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(config, allow_unicode=True), encoding="utf-8"
+    )
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "logo.png").write_bytes((ROOT / "docs" / "logo.png").read_bytes())
+    shutil.copytree(ROOT / "translations", tmp_path / "translations")
+    reference = tmp_path / "runtime" / "voxcpm" / "reference.wav"
+    uploaded_audio = io.BytesIO()
+    with wave.open(uploaded_audio, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(16000)
+        wav_file.writeframes(b"\x00\x00" * 160)
+    monkeypatch.chdir(tmp_path)
+
+    app = AppTest.from_file(ROOT / "st.py", default_timeout=60).run()
+    transcript = next(
+        item for item in app.text_area if item.label == "Matching transcript"
+    )
+    assert transcript.value == "Old transcript"
+    uploader = next(item for item in app.file_uploader if item.label == "Reference audio")
+    uploader.upload("reference.wav", uploaded_audio.getvalue(), "audio/wav").run()
+
+    assert not app.exception
+    assert reference.exists()
+    transcript = next(
+        item for item in app.text_area if item.label == "Matching transcript"
+    )
+    assert transcript.value == ""
+    clear = next(item for item in app.button if item.label == "Clear reference audio")
+    clear.click().run()
+
+    assert not app.exception
+    assert not reference.exists()
+    transcript = next(
+        item for item in app.text_area if item.label == "Matching transcript"
+    )
+    assert transcript.value == ""
+
+
+def test_reference_audio_module_import_does_not_require_demucs(monkeypatch):
+    import builtins
+    import importlib
+    import sys
+
+    real_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name == "demucs" or name.startswith("demucs."):
+            raise ImportError("synthetic missing optional dependency")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    sys.modules.pop("core._9_refer_audio", None)
+    module = importlib.import_module("core._9_refer_audio")
+    assert callable(module.extract_refer_audio_main)
+
+
+def test_dubbing_keeps_the_background_when_demucs_is_off_for_recognition(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+    from core import _9_refer_audio as references
+
+    separated = []
+    references.sf.write(tmp_path / "1.wav", [0.25] * 1600, 16000)
+    monkeypatch.setattr(references, "_AUDIO_REFERS_DIR", str(tmp_path))
+    monkeypatch.setattr(references.pd, "read_excel", lambda path: references.pd.DataFrame({"number": [1]}))
+    monkeypatch.setattr(references, "find_spec", lambda name: object())
+    monkeypatch.setattr(references, "load_key", lambda key: False)
+    monkeypatch.setitem(sys.modules, "core.asr_backend.demucs_vl",
+                        SimpleNamespace(demucs_audio=lambda: separated.append(True)))
+
+    references.extract_refer_audio_main()
+
+    assert separated == [True]
 
 
 def test_mai_sidebar_adds_credentials_to_an_older_config(monkeypatch, tmp_path):
@@ -740,7 +1126,7 @@ def test_fractional_tts_durations(monkeypatch):
     from core import _10_gen_audio as audio
     monkeypatch.setattr(audio, 'process_row', lambda row, tasks: (row['number'], 4.08))
     monkeypatch.setattr(audio, 'load_key', lambda key: 'edge_tts' if key == 'tts_method' else 2)
-    tasks = pd.DataFrame({'number': range(7)})
+    tasks = pd.DataFrame({'number': range(7), 'lines': [['hello']] * 7})
     result = audio.generate_tts_audio(tasks)
     assert result['real_dur'].tolist() == [4.08] * 7
 
@@ -777,11 +1163,11 @@ def test_explicit_upgrade_bypasses_healthy_state(monkeypatch):
     monkeypatch.setattr(installer, 'requirements_hash', lambda: 'same')
     monkeypatch.setattr(installer, 'health_check', lambda **kwargs: 0)
     calls = []
-    monkeypatch.setattr(installer, 'pip_install', lambda packages, **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(installer, 'install_packages', lambda packages, **kwargs: calls.append(kwargs))
     installer.install_base_requirements()
     assert not calls
     installer.install_base_requirements(upgrade=True)
-    assert calls[0]['extra_args'] == ['--upgrade']
+    assert calls[0]['upgrade'] is True
 
 
 @pytest.mark.skipif(not __import__('os').environ.get('VIDEOLINGO_TEST_SERVER'), reason='Opt-in live server check')
@@ -868,7 +1254,7 @@ def test_asr_install_summary_probe_failure_is_nonfatal(monkeypatch, tmp_path, ca
     monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(cuda=SimpleNamespace(is_available=unavailable)))
     installer.print_asr_summary()
     output = capsys.readouterr().out
-    assert 'Device information unavailable' in output
+    assert 'Device: unknown' in output
     assert 'Qwen3-ASR-1.7B' in output
 
 
